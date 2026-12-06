@@ -1729,6 +1729,9 @@ app.get('/api/chapter-content', async (req, res) => {
               .slice(0, 6);
 
           const fetchCatalogChapters = async (catalogUrl: string) => {
+            const catalogCacheKey = `fbcatalog:${catalogUrl}`;
+            const cachedCatalog = cacheGet(catalogCacheKey, 10 * 60 * 1000);
+            if (cachedCatalog) return cachedCatalog as { title: string; url: string; num: number }[];
             const chapters: { title: string; url: string; num: number }[] = [];
             const seenPages = new Set<string>();
             let pageUrl = catalogUrl;
@@ -1767,6 +1770,7 @@ app.get('/api/chapter-content', async (req, res) => {
               });
               pageUrl = next;
             }
+            if (chapters.length > 0) cacheSet(catalogCacheKey, chapters);
             return chapters;
           };
 
@@ -1776,6 +1780,7 @@ app.get('/api/chapter-content', async (req, res) => {
           // serves the whole chapter on one page.
           let bestText = '';
           let bestSource = '';
+          let bestCandidate: any = null;
           const attemptCandidates = async (usable: any[]) => {
             for (const cand of usable) {
               try {
@@ -1793,26 +1798,39 @@ app.get('/api/chapter-content', async (req, res) => {
                 if (meaningfulLen(fbText) > meaningfulLen(bestText)) {
                   bestText = fbText;
                   bestSource = cand.sourceName || '';
+                  bestCandidate = cand;
                 }
                 if (meaningfulLen(bestText) >= 2000) break;
               } catch {}
             }
           };
 
-          const settled = await Promise.allSettled([
-            searchBaishuwu(fbBookTitle),
-            searchYunshuzhai(fbBookTitle),
-            searchDiyizhan(fbBookTitle),
-            searchKyankanshu(fbBookTitle),
-            searchPtwxz(fbBookTitle),
-            searchBiquge(fbBookTitle),
-            searchWebNovels(fbBookTitle),
-          ]);
-          const candidates: any[] = [];
-          for (const s of settled) {
-            if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
+          // A source that already served this book once is tried first:
+          // repeat chapters then skip the search round entirely, which
+          // avoids DuckDuckGo/baishuwu rate limits on the Worker egress
+          // (the flaky part of this fallback, verified 2026-12-06).
+          const fbSourceCacheKey = `fbsource:${normTitle(fbBookTitle)}`;
+          const knownSource = cacheGet(fbSourceCacheKey, 6 * 60 * 60 * 1000);
+          if (knownSource && knownSource.sourceUrl && !isSameSiteHost(knownSource.sourceUrl, failedUrl)) {
+            await attemptCandidates([knownSource]);
           }
-          await attemptCandidates(toUsable(candidates));
+
+          if (meaningfulLen(bestText) < 300) {
+            const settled = await Promise.allSettled([
+              searchBaishuwu(fbBookTitle),
+              searchYunshuzhai(fbBookTitle),
+              searchDiyizhan(fbBookTitle),
+              searchKyankanshu(fbBookTitle),
+              searchPtwxz(fbBookTitle),
+              searchBiquge(fbBookTitle),
+              searchWebNovels(fbBookTitle),
+            ]);
+            const candidates: any[] = [];
+            for (const s of settled) {
+              if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
+            }
+            await attemptCandidates(toUsable(candidates));
+          }
 
           // Web search (DuckDuckGo) and baishuwu rate-limit bursts from
           // the Worker egress, so a first round can come back empty
@@ -1835,6 +1853,13 @@ app.get('/api/chapter-content', async (req, res) => {
           if (meaningfulLen(bestText) >= 300) {
             fullChapterText = bestText;
             fallbackSourceName = bestSource;
+            if (bestCandidate && bestCandidate.sourceUrl) {
+              cacheSet(fbSourceCacheKey, {
+                title: bestCandidate.title,
+                sourceName: bestCandidate.sourceName,
+                sourceUrl: bestCandidate.sourceUrl,
+              });
+            }
           }
         } catch {}
       }
