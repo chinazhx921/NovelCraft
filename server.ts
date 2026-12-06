@@ -1702,34 +1702,22 @@ app.get('/api/chapter-content', async (req, res) => {
 
       if (fbBookTitle && (targetNum < 999999 || targetTitleNorm)) {
         try {
-          const settled = await Promise.allSettled([
-            searchBaishuwu(fbBookTitle),
-            searchYunshuzhai(fbBookTitle),
-            searchDiyizhan(fbBookTitle),
-            searchKyankanshu(fbBookTitle),
-            searchPtwxz(fbBookTitle),
-            searchBiquge(fbBookTitle),
-            searchWebNovels(fbBookTitle),
-          ]);
-          const candidates: any[] = [];
-          for (const s of settled) {
-            if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
-          }
           const failedUrl = initialRes.finalUrl;
           // Web-sniffed results often carry suffixes like 章节/完整
           // (e.g. "韵母攻略章节"); strip them before comparing titles.
           const stripTitleSuffix = (s: string) =>
             normTitle(s).replace(/(章节|完整|全集|全文|小说|txt)$/, '');
-          const usable = candidates
-            .filter(
-              (b) =>
-                b &&
-                b.sourceUrl &&
-                (stripTitleSuffix(b.title) === stripTitleSuffix(fbBookTitle) ||
-                  stripTitleSuffix(b.title).startsWith(stripTitleSuffix(fbBookTitle)))
-            )
-            .filter((b) => !isSameSiteHost(b.sourceUrl, failedUrl))
-            .slice(0, 6);
+          const toUsable = (candidates: any[]) =>
+            candidates
+              .filter(
+                (b) =>
+                  b &&
+                  b.sourceUrl &&
+                  (stripTitleSuffix(b.title) === stripTitleSuffix(fbBookTitle) ||
+                    stripTitleSuffix(b.title).startsWith(stripTitleSuffix(fbBookTitle)))
+              )
+              .filter((b) => !isSameSiteHost(b.sourceUrl, failedUrl))
+              .slice(0, 6);
 
           const fetchCatalogChapters = async (catalogUrl: string) => {
             const chapters: { title: string; url: string; num: number }[] = [];
@@ -1779,26 +1767,62 @@ app.get('/api/chapter-content', async (req, res) => {
           // serves the whole chapter on one page.
           let bestText = '';
           let bestSource = '';
-          for (const cand of usable) {
-            try {
-              const chapters = await fetchCatalogChapters(cand.sourceUrl);
-              const match =
-                (targetNum < 999999 && chapters.find((c) => c.num === targetNum)) ||
-                chapters.find((c) => normTitle(c.title) === targetTitleNorm);
-              if (!match) continue;
-              const { html: fbHtml } = await fetchWithTranslateFallback(match.url, 8000);
-              const fbText = extractContentText(fbHtml)
-                .replace(/（本章未完，请点击下一页继续阅读）/g, '')
-                .replace(/本章未完，点击下一页继续阅读/g, '')
-                .replace(/请点击下一页继续阅读/g, '')
-                .trim();
-              if (meaningfulLen(fbText) > meaningfulLen(bestText)) {
-                bestText = fbText;
-                bestSource = cand.sourceName || '';
-              }
-              if (meaningfulLen(bestText) >= 2000) break;
-            } catch {}
+          const attemptCandidates = async (usable: any[]) => {
+            for (const cand of usable) {
+              try {
+                const chapters = await fetchCatalogChapters(cand.sourceUrl);
+                const match =
+                  (targetNum < 999999 && chapters.find((c) => c.num === targetNum)) ||
+                  chapters.find((c) => normTitle(c.title) === targetTitleNorm);
+                if (!match) continue;
+                const { html: fbHtml } = await fetchWithTranslateFallback(match.url, 8000);
+                const fbText = extractContentText(fbHtml)
+                  .replace(/（本章未完，请点击下一页继续阅读）/g, '')
+                  .replace(/本章未完，点击下一页继续阅读/g, '')
+                  .replace(/请点击下一页继续阅读/g, '')
+                  .trim();
+                if (meaningfulLen(fbText) > meaningfulLen(bestText)) {
+                  bestText = fbText;
+                  bestSource = cand.sourceName || '';
+                }
+                if (meaningfulLen(bestText) >= 2000) break;
+              } catch {}
+            }
+          };
+
+          const settled = await Promise.allSettled([
+            searchBaishuwu(fbBookTitle),
+            searchYunshuzhai(fbBookTitle),
+            searchDiyizhan(fbBookTitle),
+            searchKyankanshu(fbBookTitle),
+            searchPtwxz(fbBookTitle),
+            searchBiquge(fbBookTitle),
+            searchWebNovels(fbBookTitle),
+          ]);
+          const candidates: any[] = [];
+          for (const s of settled) {
+            if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
           }
+          await attemptCandidates(toUsable(candidates));
+
+          // Web search (DuckDuckGo) and baishuwu rate-limit bursts from
+          // the Worker egress, so a first round can come back empty
+          // even though the book exists elsewhere (verified 2026-12-06:
+          // same chapter succeeded on one request, failed on the next).
+          // One delayed retry of just those two searches.
+          if (meaningfulLen(bestText) < 300) {
+            await new Promise((r) => setTimeout(r, 1500));
+            const retry = await Promise.allSettled([
+              searchWebNovels(fbBookTitle),
+              searchBaishuwu(fbBookTitle),
+            ]);
+            const retryCandidates: any[] = [];
+            for (const s of retry) {
+              if (s.status === 'fulfilled' && Array.isArray(s.value)) retryCandidates.push(...s.value);
+            }
+            await attemptCandidates(toUsable(retryCandidates));
+          }
+
           if (meaningfulLen(bestText) >= 300) {
             fullChapterText = bestText;
             fallbackSourceName = bestSource;
@@ -1815,7 +1839,12 @@ app.get('/api/chapter-content', async (req, res) => {
       url: initialRes.finalUrl,
       ...(fallbackSourceName ? { fallbackSource: fallbackSourceName } : {}),
     };
-    cacheSet(chapterCacheKey, chapterResult);
+    // Never cache a junk/empty extraction: the cross-source fallback is
+    // flaky (upstream rate limits), and caching the junk would serve it
+    // for 30 minutes without retrying the fallback.
+    if (meaningfulLen(fullChapterText) >= 300 || /\[IMAGE:/.test(fullChapterText)) {
+      cacheSet(chapterCacheKey, chapterResult);
+    }
     res.json(chapterResult);
   } catch (err: any) {
     console.error('Fetch chapter content error:', err);
