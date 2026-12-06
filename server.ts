@@ -477,12 +477,32 @@ const TRENDING_BOOKS = [
 // Direct Ethical & Urban Novel Search Sources
 async function searchBaishuwu(keyword: string): Promise<any[]> {
   try {
+    // 百书屋 search POST sometimes drops bare requests: establish a session
+    // first (GET the search page) and replay its cookies on the POST.
+    let cookie = '';
+    try {
+      const seed = await fetch('https://www.baishuwu.com/search.html', {
+        headers: { 'User-Agent': getRandomUserAgent() },
+        signal: AbortSignal.timeout(8000),
+      });
+      const rawCookies: string[] =
+        typeof (seed.headers as any).getSetCookie === 'function'
+          ? (seed.headers as any).getSetCookie()
+          : [seed.headers.get('set-cookie') || ''];
+      cookie = rawCookies
+        .filter(Boolean)
+        .map((c) => c.split(';')[0].trim())
+        .join('; ');
+    } catch {}
     const { html, finalUrl } = await fetchWithEncoding(
       'https://www.baishuwu.com/search.html',
-      4000,
+      10000,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          ...(cookie ? { Cookie: cookie } : {}),
+        },
         body: `s=${encodeURIComponent(keyword)}`,
       }
     );
@@ -1244,8 +1264,17 @@ app.get('/api/book-detail', async (req, res) => {
         // Strip a trailing update date some sites append to the chapter
         // title, e.g. 第一站 "第一章 07-20 13:32" -> "第一章".
         chTitle = chTitle.replace(/\s+\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s*$/, '').trim();
-        // Handle sites like yunshuzhai where chapter <a> text is empty or placeholder "（）"
-        if (!chTitle || chTitle === '（）' || chTitle === '()') {
+        // Handle sites like yunshuzhai where chapter <a> text is empty or
+        // a bare placeholder with no real title: "（）", "（1）", or "第章"
+        // (the site fills the number with JS, so static HTML has none).
+        if (
+          !chTitle ||
+          chTitle === '（）' ||
+          chTitle === '()' ||
+          /^（\d+）$/.test(chTitle) ||
+          /^\(\d+\)$/.test(chTitle) ||
+          /^第[章节回集部篇卷]$/.test(chTitle)
+        ) {
           if (inContainer && /\/\d+(?:\.html)?$/i.test(fullUrl)) {
             const numMatch = fullUrl.match(/\/(\d+)(?:\.html)?$/i);
             chTitle = numMatch ? `第${numMatch[1]}章` : `第${orderCounter + 1}章`;
@@ -1255,6 +1284,10 @@ app.get('/api/book-detail', async (req, res) => {
         }
 
         if (!isLikelyChapterLink(fullUrl, pageUrl, chTitle, inContainer)) return;
+
+        // Drop catalog sort toggles some sites mix into the chapter list
+        // (e.g. 百书屋 "当前正序" / "当前倒序" links back to the same list).
+        if (/^当前(正序|倒序)$/.test(chTitle)) return;
 
         // Drop obvious non-chapter junk the source site mixes into the
         // catalog (ads, vote-begging, notices, "my new book" plugs).
@@ -1369,7 +1402,7 @@ app.get('/api/chapter-content', async (req, res) => {
         targetScope.find('a').each((_, el) => {
           const href = $(el).attr('href');
           const txt = $(el).text().trim();
-          if (href && !href.startsWith('javascript') && !/首页|书架|登录/.test(txt)) {
+          if (href && !href.startsWith('javascript') && !/首页|书架|登录|当前正序|当前倒序/.test(txt)) {
             links.push(href.startsWith('http') ? href : new URL(href, finalUrl).toString());
           }
         });
