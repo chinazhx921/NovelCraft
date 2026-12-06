@@ -198,6 +198,8 @@ async function fetchCatalogChapterLinks(
       }
       const chTitle = cat$(el).text().replace(/\s+/g, ' ').trim();
       if (!chTitle || !isLikelyChapterLink(fullUrl, catFinalUrl, chTitle, containers.length > 0)) return;
+      // Navigation links some catalogs mix into the chapter list.
+      if (/^(返回详情|返回目录|返回书页|回目录|回首页)$/.test(chTitle)) return;
       // Book-info pages (e.g. baishuwu /infos/123/) are recommendations
       // for other books, never chapters of this one.
       if (/\/(infos?|bookinfo)\/\d+\/?$/i.test(new URL(fullUrl).pathname)) return;
