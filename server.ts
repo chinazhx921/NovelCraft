@@ -37,6 +37,190 @@ function cacheSet(key: string, data: any) {
   apiCache.set(key, { ts: Date.now(), data });
 }
 
+// ---- Shared chapter extraction / source-quality helpers ----
+// Used by /api/book-detail (auto-scan + source replacement) and
+// /api/chapter-content (per-chapter cross-source fallback).
+
+const CHAPTER_CONTENT_CANDIDATES = [
+  'article.reading-container',
+  '.reading-container',
+  '#nr1',
+  '.showtxt',
+  '#content',
+  '#chaptercontent',
+  '#BookText',
+  '#rtext',
+  '.txtnav',
+  '.readmain',
+  '.chapter_content',
+  '.read-content',
+  '.readcontent',
+  '.chapter-content',
+  '[itemprop="articleBody"]',
+  'article',
+  '.word_read',
+  '#htmlContent',
+  '#booktxt',
+  '#txtContent',
+  '.read-text',
+  'div[id*="content"]',
+  '.content',
+];
+
+// Resolves relative image URLs to absolute ones first, so image-based
+// chapters survive formatNovelText instead of becoming empty text.
+function resolveChapterImages($ctx: cheerio.CheerioAPI, scope: cheerio.Cheerio<any>, baseUrl: string) {
+  scope.find('img').each((_, img) => {
+    const $img = $ctx(img);
+    // Lazy-loaded chapter images usually carry the real URL in a
+    // data-* attribute (often relative) with a placeholder in src;
+    // some sources only provide srcset. Take the first usable URL.
+    const srcsetFirst = ($img.attr('srcset') || '').split(',')[0]?.trim().split(/\s+/)[0] || '';
+    const rawSrc =
+      $img.attr('data-original') ||
+      $img.attr('data-src') ||
+      $img.attr('data-lazy-src') ||
+      $img.attr('src') ||
+      srcsetFirst ||
+      '';
+    if (!rawSrc.trim() || rawSrc.startsWith('data:')) {
+      $img.remove();
+      return;
+    }
+    // Drop 1x1 tracking pixels and obvious ad / logo images.
+    const w = $img.attr('width');
+    const h = $img.attr('height');
+    if ((w === '1' && h === '1') || /1x1|tracking|pixel\.gif/i.test(rawSrc)) {
+      $img.remove();
+      return;
+    }
+    try {
+      $img.attr('src', new URL(rawSrc, baseUrl).toString());
+      // formatNovelText prefers data-* over src, so a relative lazy
+      // URL left behind would shadow the resolved absolute src and
+      // produce a marker the reader cannot render as an image.
+      // Drop the lazy attributes so only the resolved src remains.
+      $img.removeAttr('data-original');
+      $img.removeAttr('data-src');
+      $img.removeAttr('data-lazy-src');
+      $img.removeAttr('srcset');
+    } catch {
+      $img.remove();
+    }
+  });
+}
+
+function extractChapterContentText(htmlStr: string, baseUrl: string): string {
+  const $ctx = cheerio.load(htmlStr);
+  let rawHtml = '';
+  for (const selector of CHAPTER_CONTENT_CANDIDATES) {
+    const match = $ctx(selector);
+    // Accept a container that is image-only as well: text length alone
+    // would reject a chapter whose "text" is scanned-page images.
+    if (match.length > 0 && (match.text().trim().length > 60 || match.find('img').length > 0)) {
+      match.find('script, style, iframe, button, select, noscript, .read_btn, .ad, .advertisement, .ads, .chapter-nav, .page-nav').remove();
+      resolveChapterImages($ctx, match, baseUrl);
+      rawHtml = match.html() || '';
+      break;
+    }
+  }
+
+  if (!rawHtml || (rawHtml.length < 60 && !/\[IMAGE:/.test(rawHtml) && !$ctx('body').find('img').length)) {
+    $ctx('script, style, a, table, button, select, noscript, .toplink, .bottem, .read_tip, h1, h2, h3, .header, .footer, .read_btn').remove();
+    resolveChapterImages($ctx, $ctx('body'), baseUrl);
+    // Use HTML (not .text()) so <img> markers survive the fallback too.
+    let bodyHtml = $ctx('body').html() || '';
+    bodyHtml = bodyHtml.replace(/选择背景颜色[^\n]*/g, '').replace(/选择字体大小[^\n]*/g, '');
+    rawHtml = bodyHtml;
+  }
+
+  return formatNovelText(rawHtml);
+}
+
+// Meaningful (non-whitespace, non-image-marker) character count of an
+// extracted chapter text. Empty/junk extractions (nav + copyright
+// only) land around ~100; real chapters are thousands.
+function meaningfulTextLen(t: string): number {
+  return t.replace(/\[IMAGE:[^\]]+\]/g, '').replace(/\s+/g, '').length;
+}
+
+function isUsableChapterText(t: string): boolean {
+  return meaningfulTextLen(t) >= 300 || /\[IMAGE:/.test(t);
+}
+
+function parseChapterNoGlobal(t: string): number {
+  const n = extractChapterNumber(t);
+  if (n < 999999) return n;
+  // Baishuwu-style titles: 【书名】（99） or combined 【书名】（45-46）
+  const m = t.match(/[（(]\s*(\d{1,5})(?:\s*[-~—]\s*\d{1,5})?\s*[）)]/);
+  return m ? parseInt(m[1], 10) : 999999;
+}
+
+// Fetch one chapter page and report whether its body is usable text.
+// Used to scan a source's quality before trusting its catalog.
+async function probeChapterText(chapterUrl: string): Promise<boolean> {
+  try {
+    const { html, finalUrl } = await fetchWithTranslateFallback(chapterUrl, 7000);
+    return isUsableChapterText(extractChapterContentText(html, finalUrl));
+  } catch {
+    return false;
+  }
+}
+
+// Fetch a catalog (following 下一页 up to 8 pages) and return its
+// chapter links. Cached 10 min per catalog URL.
+async function fetchCatalogChapterLinks(
+  catalogUrl: string,
+  targetNum = 999999
+): Promise<{ title: string; url: string; num: number }[]> {
+  const catalogCacheKey = `fbcatalog:${catalogUrl}`;
+  const cachedCatalog = cacheGet(catalogCacheKey, 10 * 60 * 1000);
+  if (cachedCatalog) return cachedCatalog as { title: string; url: string; num: number }[];
+  const chapters: { title: string; url: string; num: number }[] = [];
+  const seenPages = new Set<string>();
+  let pageUrl = catalogUrl;
+  for (let p = 0; p < 12 && pageUrl && !seenPages.has(pageUrl); p++) {
+    seenPages.add(pageUrl);
+    const { html: catHtml, finalUrl: catFinalUrl } = await fetchWithTranslateFallback(pageUrl, 8000);
+    const cat$ = cheerio.load(catHtml);
+    const containers = cat$(
+      '#list, .listmain, .centent, .book-list, #chapters, .catalog, .chapter-list, .chapter-list-box, .book_chapter, .volume, .chapterlist, dl, .layout-col1, .section-list, .grid, .mulu, ul.chapter, #chapterlist'
+    );
+    const scope = containers.length > 0 ? containers : cat$('body');
+    scope.find('a').each((_, el) => {
+      const href = cat$(el).attr('href');
+      if (!href || href.startsWith('javascript') || href === '#') return;
+      let fullUrl = '';
+      try {
+        fullUrl = href.startsWith('http') ? href : new URL(href, catFinalUrl).toString();
+      } catch {
+        return;
+      }
+      const chTitle = cat$(el).text().replace(/\s+/g, ' ').trim();
+      if (!chTitle || !isLikelyChapterLink(fullUrl, catFinalUrl, chTitle, containers.length > 0)) return;
+      // Book-info pages (e.g. baishuwu /infos/123/) are recommendations
+      // for other books, never chapters of this one.
+      if (/\/(infos?|bookinfo)\/\d+\/?$/i.test(new URL(fullUrl).pathname)) return;
+      chapters.push({ title: chTitle, url: fullUrl, num: parseChapterNoGlobal(chTitle) });
+    });
+    if (targetNum < 999999 && chapters.some((c) => c.num === targetNum)) break;
+    let next = '';
+    cat$('a').each((_, el) => {
+      if (next) return;
+      const t = cat$(el).text().trim();
+      const href = cat$(el).attr('href') || '';
+      if (/^(下一页|下页|下一頁)$/.test(t) && href && !href.startsWith('javascript')) {
+        try {
+          next = new URL(href, catFinalUrl).toString();
+        } catch {}
+      }
+    });
+    pageUrl = next;
+  }
+  if (chapters.length > 0) cacheSet(catalogCacheKey, chapters);
+  return chapters;
+}
+
 // Lightweight health endpoint for Cloudflare deployment verification.
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'NovelCraft API' });
@@ -1344,7 +1528,7 @@ app.get('/api/book-detail', async (req, res) => {
     });
 
     // Re-index sequentially from 1 to N
-    const chapters = dedupedChapters.map((c, index) => ({
+    let chapters = dedupedChapters.map((c, index) => ({
       index: index + 1,
       title: c.title,
       url: c.url,
@@ -1359,15 +1543,135 @@ app.get('/api/book-detail', async (req, res) => {
       });
     }
 
+    // Auto-scan + source replacement: sample this source's chapters
+    // (first + last, middle as tiebreak). If most sampled bodies are
+    // empty/junk, the source is unsuitable for this book — search the
+    // web and other sources for the same book, validate a candidate
+    // source the same way, and replace the whole catalog with the
+    // validated source's catalog. Per-chapter fallback in
+    // /api/chapter-content remains as the second layer.
+    let responseSourceUrl = finalUrl;
+    let replacedFrom = '';
+    if (chapters.length >= 3) {
+      try {
+        const firstOk = probeChapterText(chapters[0].url);
+        const lastOk = probeChapterText(chapters[chapters.length - 1].url);
+        const [fOk, lOk] = await Promise.all([firstOk, lastOk]);
+        let failCount = (fOk ? 0 : 1) + (lOk ? 0 : 1);
+        if (failCount === 1) {
+          const midOk = await probeChapterText(chapters[Math.floor(chapters.length / 2)].url);
+          if (!midOk) failCount++;
+        }
+        if (failCount >= 2) {
+          const normTitleLocal = (s: string) => (s || '').replace(/[《》\s]/g, '').toLowerCase();
+          const stripSuffixLocal = (s: string) =>
+            normTitleLocal(s).replace(/(章节|完整|全集|全文|小说|txt)$/, '');
+          const settled = await Promise.allSettled([
+            searchBaishuwu(title),
+            searchYunshuzhai(title),
+            searchDiyizhan(title),
+            searchKyankanshu(title),
+            searchPtwxz(title),
+            searchBiquge(title),
+            searchWebNovels(title),
+          ]);
+          const candidates: any[] = [];
+          for (const s of settled) {
+            if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
+          }
+          const usable = candidates
+            .filter(
+              (b) =>
+                b &&
+                b.sourceUrl &&
+                (stripSuffixLocal(b.title) === stripSuffixLocal(title) ||
+                  stripSuffixLocal(b.title).startsWith(stripSuffixLocal(title)))
+            )
+            .filter((b) => !isSameSiteHost(b.sourceUrl, finalUrl))
+            .slice(0, 4);
+
+          for (const cand of usable) {
+            try {
+              const links = await fetchCatalogChapterLinks(cand.sourceUrl);
+              if (links.length < 3) continue;
+              const sorted = [...links].sort((a, b) => {
+                if (a.num !== b.num) return a.num - b.num;
+                return 0;
+              });
+              const seen = new Set<string>();
+              const deduped = sorted.filter((c) => {
+                const key = `${c.num}||${c.title.replace(/\s+/g, '')}`;
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+              });
+              // Drop promo/recommendation entries mixed into the
+              // catalog (unnumbered, marketing-flavored titles) when
+              // the catalog is mostly properly numbered chapters.
+              const numberedRatio =
+                deduped.filter((c) => c.num < 999999).length / Math.max(1, deduped.length);
+              const cleaned =
+                numberedRatio >= 0.7
+                  ? deduped.filter(
+                      (c) =>
+                        c.num < 999999 ||
+                        !/免费阅读|语音听书|最新章节|全文阅读|免费阅读/.test(c.title)
+                    )
+                  : deduped;
+              // Coverage guard: a replacement catalog that only covers
+              // part of the book (e.g. baishuwu pagination truncated
+              // at ~46 of ~100 chapters) is worse than keeping the
+              // original catalog + per-chapter fallback. Require the
+              // candidate to cover most of the original's distinct
+              // chapter numbers.
+              const originalDistinct = new Set(
+                dedupedChapters.map((c) => c.chapterNumber).filter((n) => n < 999999)
+              ).size;
+              const candidateDistinct = new Set(
+                cleaned.map((c) => c.num).filter((n) => n < 999999)
+              ).size;
+              if (originalDistinct >= 10 && candidateDistinct < originalDistinct * 0.7) {
+                continue;
+              }
+              const candOk =
+                (await probeChapterText(cleaned[0].url)) ||
+                (await probeChapterText(cleaned[cleaned.length - 1].url));
+              if (!candOk) continue;
+              chapters = cleaned.map((c, index) => ({
+                index: index + 1,
+                title: c.title,
+                url: c.url,
+              }));
+              try {
+                replacedFrom = new URL(finalUrl).hostname.replace(/^(www|m)\./, '');
+              } catch {
+                replacedFrom = finalUrl;
+              }
+              responseSourceUrl = cand.sourceUrl;
+              // Remember the validated source so per-chapter fallback
+              // goes straight to it for this book.
+              cacheSet(`fbsource:${normTitleLocal(title)}`, {
+                title: cand.title,
+                sourceName: cand.sourceName,
+                sourceUrl: cand.sourceUrl,
+              });
+              break;
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+
     const detailResult = {
       book: {
         title,
         author,
         intro,
         cover: cover || '',
-        sourceUrl: finalUrl,
+        sourceUrl: responseSourceUrl,
         chapters,
         totalChapters: chapters.length,
+        ...(replacedFrom ? { replacedFrom } : {}),
       }
     };
     cacheSet(detailCacheKey, detailResult);
@@ -1446,103 +1750,7 @@ app.get('/api/chapter-content', async (req, res) => {
     // "第一章 陨落的天才()" -> "第一章 陨落的天才".
     title = title.replace(/\s*\(\s*\)\s*$/, '').replace(/\s*（\s*）\s*$/, '').trim();
 
-    const candidates = [
-      'article.reading-container',
-      '.reading-container',
-      '#nr1',
-      '.showtxt',
-      '#content',
-      '#chaptercontent',
-      '#BookText',
-      '#rtext',
-      '.txtnav',
-      '.readmain',
-      '.chapter_content',
-      '.read-content',
-      '.readcontent',
-      '.chapter-content',
-      '[itemprop="articleBody"]',
-      'article',
-      '.word_read',
-      '#htmlContent',
-      '#booktxt',
-      '#txtContent',
-      '.read-text',
-      'div[id*="content"]',
-      '.content',
-    ];
-
-    // Helper: Extract content from HTML string without mutating Cheerio state
-    // Resolves relative image URLs to absolute ones first, so image-based
-    // chapters survive formatNovelText instead of becoming empty text.
-    const resolveImages = ($ctx: cheerio.CheerioAPI, scope: cheerio.Cheerio<any>) => {
-      scope.find('img').each((_, img) => {
-        const $img = $ctx(img);
-        // Lazy-loaded chapter images usually carry the real URL in a
-        // data-* attribute (often relative) with a placeholder in src;
-        // some sources only provide srcset. Take the first usable URL.
-        const srcsetFirst = ($img.attr('srcset') || '').split(',')[0]?.trim().split(/\s+/)[0] || '';
-        const rawSrc =
-          $img.attr('data-original') ||
-          $img.attr('data-src') ||
-          $img.attr('data-lazy-src') ||
-          $img.attr('src') ||
-          srcsetFirst ||
-          '';
-        if (!rawSrc.trim() || rawSrc.startsWith('data:')) {
-          $img.remove();
-          return;
-        }
-        // Drop 1x1 tracking pixels and obvious ad / logo images.
-        const w = $img.attr('width');
-        const h = $img.attr('height');
-        if ((w === '1' && h === '1') || /1x1|tracking|pixel\.gif/i.test(rawSrc)) {
-          $img.remove();
-          return;
-        }
-        try {
-          $img.attr('src', new URL(rawSrc, currentUrl).toString());
-          // formatNovelText prefers data-* over src, so a relative lazy
-          // URL left behind would shadow the resolved absolute src and
-          // produce a marker the reader cannot render as an image.
-          // Drop the lazy attributes so only the resolved src remains.
-          $img.removeAttr('data-original');
-          $img.removeAttr('data-src');
-          $img.removeAttr('data-lazy-src');
-          $img.removeAttr('srcset');
-        } catch {
-          $img.remove();
-        }
-      });
-    };
-    const extractContentText = (htmlStr: string): string => {
-      const $ctx = cheerio.load(htmlStr);
-      let rawHtml = '';
-      for (const selector of candidates) {
-        const match = $ctx(selector);
-        // Accept a container that is image-only as well: text length alone
-        // would reject a chapter whose "text" is scanned-page images.
-        if (match.length > 0 && (match.text().trim().length > 60 || match.find('img').length > 0)) {
-          match.find('script, style, iframe, button, select, noscript, .read_btn, .ad, .advertisement, .ads, .chapter-nav, .page-nav').remove();
-          resolveImages($ctx, match);
-          rawHtml = match.html() || '';
-          break;
-        }
-      }
-
-      if (!rawHtml || (rawHtml.length < 60 && !/\[IMAGE:/.test(rawHtml) && !$ctx('body').find('img').length)) {
-        $ctx('script, style, a, table, button, select, noscript, .toplink, .bottem, .read_tip, h1, h2, h3, .header, .footer, .read_btn').remove();
-        resolveImages($ctx, $ctx('body'));
-        // Use HTML (not .text()) so <img> markers survive the fallback too.
-        let bodyHtml = $ctx('body').html() || '';
-        bodyHtml = bodyHtml.replace(/选择背景颜色[^\n]*/g, '').replace(/选择字体大小[^\n]*/g, '');
-        rawHtml = bodyHtml;
-      }
-
-      return formatNovelText(rawHtml);
-    };
-
-    let fullChapterText = extractContentText(currentHtml);
+    let fullChapterText = extractChapterContentText(currentHtml, currentUrl);
     let subpageCount = 1;
     const visitedUrls = new Set<string>();
     visitedUrls.add(currentUrl);
@@ -1627,7 +1835,7 @@ app.get('/api/chapter-content', async (req, res) => {
         currentHtml = subRes.html;
         current$ = cheerio.load(currentHtml);
 
-        const subText = extractContentText(currentHtml);
+        const subText = extractChapterContentText(currentHtml, currentUrl);
         // Guard against sources that serve the same page for every _N
         // (clamped pagination): appending it again would duplicate the
         // chapter content.
@@ -1662,16 +1870,9 @@ app.get('/api/chapter-content', async (req, res) => {
     // only page junk, find the same book + chapter on another source
     // and use its text instead.
     let fallbackSourceName = '';
-    const meaningfulLen = (t: string) =>
-      t.replace(/\[IMAGE:[^\]]+\]/g, '').replace(/\s+/g, '').length;
+    const meaningfulLen = meaningfulTextLen;
     if (meaningfulLen(fullChapterText) < 300 && !/\[IMAGE:/.test(fullChapterText)) {
-      const parseChapterNo = (t: string): number => {
-        const n = extractChapterNumber(t);
-        if (n < 999999) return n;
-        // Baishuwu-style titles: 【书名】（99）
-        const m = t.match(/[（(]\s*(\d{1,5})\s*[）)]/);
-        return m ? parseInt(m[1], 10) : 999999;
-      };
+      const parseChapterNo = parseChapterNoGlobal;
       const normTitle = (s: string) => (s || '').replace(/[《》\s]/g, '').toLowerCase();
 
       // Book title: explicit param first, else derive from og:title /
@@ -1728,52 +1929,6 @@ app.get('/api/chapter-content', async (req, res) => {
               .filter((b) => !isSameSiteHost(b.sourceUrl, failedUrl))
               .slice(0, 6);
 
-          const fetchCatalogChapters = async (catalogUrl: string) => {
-            const catalogCacheKey = `fbcatalog:${catalogUrl}`;
-            const cachedCatalog = cacheGet(catalogCacheKey, 10 * 60 * 1000);
-            if (cachedCatalog) return cachedCatalog as { title: string; url: string; num: number }[];
-            const chapters: { title: string; url: string; num: number }[] = [];
-            const seenPages = new Set<string>();
-            let pageUrl = catalogUrl;
-            for (let p = 0; p < 8 && pageUrl && !seenPages.has(pageUrl); p++) {
-              seenPages.add(pageUrl);
-              const { html: catHtml, finalUrl: catFinalUrl } = await fetchWithTranslateFallback(pageUrl, 8000);
-              const cat$ = cheerio.load(catHtml);
-              const containers = cat$(
-                '#list, .listmain, .centent, .book-list, #chapters, .catalog, .chapter-list, .chapter-list-box, .book_chapter, .volume, .chapterlist, dl, .layout-col1, .section-list, .grid, .mulu, ul.chapter, #chapterlist'
-              );
-              const scope = containers.length > 0 ? containers : cat$('body');
-              scope.find('a').each((_, el) => {
-                const href = cat$(el).attr('href');
-                if (!href || href.startsWith('javascript') || href === '#') return;
-                let fullUrl = '';
-                try {
-                  fullUrl = href.startsWith('http') ? href : new URL(href, catFinalUrl).toString();
-                } catch {
-                  return;
-                }
-                const chTitle = cat$(el).text().replace(/\s+/g, ' ').trim();
-                if (!chTitle || !isLikelyChapterLink(fullUrl, catFinalUrl, chTitle, containers.length > 0)) return;
-                chapters.push({ title: chTitle, url: fullUrl, num: parseChapterNo(chTitle) });
-              });
-              if (targetNum < 999999 && chapters.some((c) => c.num === targetNum)) break;
-              let next = '';
-              cat$('a').each((_, el) => {
-                if (next) return;
-                const t = cat$(el).text().trim();
-                const href = cat$(el).attr('href') || '';
-                if (/^(下一页|下页|下一頁)$/.test(t) && href && !href.startsWith('javascript')) {
-                  try {
-                    next = new URL(href, catFinalUrl).toString();
-                  } catch {}
-                }
-              });
-              pageUrl = next;
-            }
-            if (chapters.length > 0) cacheSet(catalogCacheKey, chapters);
-            return chapters;
-          };
-
           // Try candidates in order, keep the longest text found: some
           // sources paginate a chapter into subpages, so a first-page
           // extract can be a few hundred chars while another source
@@ -1784,13 +1939,13 @@ app.get('/api/chapter-content', async (req, res) => {
           const attemptCandidates = async (usable: any[]) => {
             for (const cand of usable) {
               try {
-                const chapters = await fetchCatalogChapters(cand.sourceUrl);
+                const chapters = await fetchCatalogChapterLinks(cand.sourceUrl, targetNum);
                 const match =
                   (targetNum < 999999 && chapters.find((c) => c.num === targetNum)) ||
                   chapters.find((c) => normTitle(c.title) === targetTitleNorm);
                 if (!match) continue;
-                const { html: fbHtml } = await fetchWithTranslateFallback(match.url, 8000);
-                const fbText = extractContentText(fbHtml)
+                const { html: fbHtml, finalUrl: fbFinalUrl } = await fetchWithTranslateFallback(match.url, 8000);
+                const fbText = extractChapterContentText(fbHtml, fbFinalUrl)
                   .replace(/（本章未完，请点击下一页继续阅读）/g, '')
                   .replace(/本章未完，点击下一页继续阅读/g, '')
                   .replace(/请点击下一页继续阅读/g, '')
