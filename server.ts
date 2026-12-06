@@ -1697,7 +1697,16 @@ app.get('/api/chapter-content', async (req, res) => {
         }
       }
 
-      const targetNum = parseChapterNo(chapterTitle || title);
+      let targetNum = parseChapterNo(chapterTitle || title);
+      if (targetNum >= 999999) {
+        // The handler's `title` can be the book name (h1) rather than
+        // the chapter title; og:title / <title> usually carry 第X章
+        // (e.g. "第七章_韵母攻略", "韵母攻略 第七章 - 作者 - 云书斋").
+        targetNum = parseChapterNo(current$('meta[property="og:title"]').attr('content') || '');
+        if (targetNum >= 999999) {
+          targetNum = parseChapterNo(current$('title').text());
+        }
+      }
       const targetTitleNorm = normTitle(chapterTitle || title);
 
       if (fbBookTitle && (targetNum < 999999 || targetTitleNorm)) {
