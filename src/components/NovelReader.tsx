@@ -82,11 +82,11 @@ export const NovelReader: React.FC<NovelReaderProps> = ({
         let res;
         if (currentChapter.url) {
           res = await fetch(
-            `/api/chapter-content?url=${encodeURIComponent(currentChapter.url)}&chapterTitle=${encodeURIComponent(currentChapter.title)}`
+            `/api/chapter-content?url=${encodeURIComponent(currentChapter.url)}&chapterTitle=${encodeURIComponent(currentChapter.title)}&bookTitle=${encodeURIComponent(novel.title)}`
           );
         } else {
           res = await fetch(
-            `/api/chapter-content?bookId=${encodeURIComponent(novel.id)}&chapterIndex=${currentChapterIndex}&chapterTitle=${encodeURIComponent(currentChapter.title)}`
+            `/api/chapter-content?bookId=${encodeURIComponent(novel.id)}&chapterIndex=${currentChapterIndex}&chapterTitle=${encodeURIComponent(currentChapter.title)}&bookTitle=${encodeURIComponent(novel.title)}`
           );
         }
 

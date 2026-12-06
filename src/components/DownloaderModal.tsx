@@ -68,7 +68,7 @@ export const DownloaderModal: React.FC<DownloaderModalProps> = ({
             let chapterText = '';
             if (ch.url) {
               const res = await fetch(
-                `/api/chapter-content?url=${encodeURIComponent(ch.url)}&chapterTitle=${encodeURIComponent(ch.title)}`
+                `/api/chapter-content?url=${encodeURIComponent(ch.url)}&chapterTitle=${encodeURIComponent(ch.title)}&bookTitle=${encodeURIComponent(novel.title)}`
               );
               // Previously res.ok was never checked: a 502 error body
               // {error: ...} has no content, so the chapter was silently
@@ -81,7 +81,7 @@ export const DownloaderModal: React.FC<DownloaderModalProps> = ({
               chapterText = data.content || '';
             } else {
               const res = await fetch(
-                `/api/chapter-content?bookId=${encodeURIComponent(novel.id)}&chapterIndex=${ch.index}&chapterTitle=${encodeURIComponent(ch.title)}`
+                `/api/chapter-content?bookId=${encodeURIComponent(novel.id)}&chapterIndex=${ch.index}&chapterTitle=${encodeURIComponent(ch.title)}&bookTitle=${encodeURIComponent(novel.title)}`
               );
               if (!res.ok) {
                 const errData = await res.json().catch(() => ({}));

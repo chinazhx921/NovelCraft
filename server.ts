@@ -477,32 +477,12 @@ const TRENDING_BOOKS = [
 // Direct Ethical & Urban Novel Search Sources
 async function searchBaishuwu(keyword: string): Promise<any[]> {
   try {
-    // 百书屋 search POST sometimes drops bare requests: establish a session
-    // first (GET the search page) and replay its cookies on the POST.
-    let cookie = '';
-    try {
-      const seed = await fetch('https://www.baishuwu.com/search.html', {
-        headers: { 'User-Agent': getRandomUserAgent() },
-        signal: AbortSignal.timeout(8000),
-      });
-      const rawCookies: string[] =
-        typeof (seed.headers as any).getSetCookie === 'function'
-          ? (seed.headers as any).getSetCookie()
-          : [seed.headers.get('set-cookie') || ''];
-      cookie = rawCookies
-        .filter(Boolean)
-        .map((c) => c.split(';')[0].trim())
-        .join('; ');
-    } catch {}
     const { html, finalUrl } = await fetchWithEncoding(
       'https://www.baishuwu.com/search.html',
-      10000,
+      4000,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          ...(cookie ? { Cookie: cookie } : {}),
-        },
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: `s=${encodeURIComponent(keyword)}`,
       }
     );
@@ -1264,17 +1244,8 @@ app.get('/api/book-detail', async (req, res) => {
         // Strip a trailing update date some sites append to the chapter
         // title, e.g. 第一站 "第一章 07-20 13:32" -> "第一章".
         chTitle = chTitle.replace(/\s+\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s*$/, '').trim();
-        // Handle sites like yunshuzhai where chapter <a> text is empty or
-        // a bare placeholder with no real title: "（）", "（1）", or "第章"
-        // (the site fills the number with JS, so static HTML has none).
-        if (
-          !chTitle ||
-          chTitle === '（）' ||
-          chTitle === '()' ||
-          /^（\d+）$/.test(chTitle) ||
-          /^\(\d+\)$/.test(chTitle) ||
-          /^第[章节回集部篇卷]$/.test(chTitle)
-        ) {
+        // Handle sites like yunshuzhai where chapter <a> text is empty or placeholder "（）"
+        if (!chTitle || chTitle === '（）' || chTitle === '()') {
           if (inContainer && /\/\d+(?:\.html)?$/i.test(fullUrl)) {
             const numMatch = fullUrl.match(/\/(\d+)(?:\.html)?$/i);
             chTitle = numMatch ? `第${numMatch[1]}章` : `第${orderCounter + 1}章`;
@@ -1284,10 +1255,6 @@ app.get('/api/book-detail', async (req, res) => {
         }
 
         if (!isLikelyChapterLink(fullUrl, pageUrl, chTitle, inContainer)) return;
-
-        // Drop catalog sort toggles some sites mix into the chapter list
-        // (e.g. 百书屋 "当前正序" / "当前倒序" links back to the same list).
-        if (/^当前(正序|倒序)$/.test(chTitle)) return;
 
         // Drop obvious non-chapter junk the source site mixes into the
         // catalog (ads, vote-begging, notices, "my new book" plugs).
@@ -1380,11 +1347,12 @@ app.get('/api/book-detail', async (req, res) => {
 
 // 4. Get Chapter Content (With Recursive Subpage Concatenation & Guaranteed Full-Text)
 app.get('/api/chapter-content', async (req, res) => {
-  const { url, bookId, chapterIndex, chapterTitle } = req.query as {
+  const { url, bookId, chapterIndex, chapterTitle, bookTitle } = req.query as {
     url?: string;
     bookId?: string;
     chapterIndex?: string;
     chapterTitle?: string;
+    bookTitle?: string;
   };
 
   let targetUrl = url;
@@ -1402,7 +1370,7 @@ app.get('/api/chapter-content', async (req, res) => {
         targetScope.find('a').each((_, el) => {
           const href = $(el).attr('href');
           const txt = $(el).text().trim();
-          if (href && !href.startsWith('javascript') && !/首页|书架|登录|当前正序|当前倒序/.test(txt)) {
+          if (href && !href.startsWith('javascript') && !/首页|书架|登录/.test(txt)) {
             links.push(href.startsWith('http') ? href : new URL(href, finalUrl).toString());
           }
         });
@@ -1654,12 +1622,165 @@ app.get('/api/chapter-content', async (req, res) => {
       .replace(/^　　([^\n]*?)\(\)(\n|$)/, '　　$1$2')
       .trim();
 
+    // Cross-source fallback: some sources serve an empty chapter body
+    // while the catalog stays intact (verified 2026-12-06: yunshuzhai
+    // book 14546 《韵母攻略》 renders an empty #novel-content on every
+    // chapter page, even in a real browser). When the extracted text is
+    // only page junk, find the same book + chapter on another source
+    // and use its text instead.
+    let fallbackSourceName = '';
+    const meaningfulLen = (t: string) =>
+      t.replace(/\[IMAGE:[^\]]+\]/g, '').replace(/\s+/g, '').length;
+    if (meaningfulLen(fullChapterText) < 300 && !/\[IMAGE:/.test(fullChapterText)) {
+      const parseChapterNo = (t: string): number => {
+        const n = extractChapterNumber(t);
+        if (n < 999999) return n;
+        // Baishuwu-style titles: 【书名】（99）
+        const m = t.match(/[（(]\s*(\d{1,5})\s*[）)]/);
+        return m ? parseInt(m[1], 10) : 999999;
+      };
+      const normTitle = (s: string) => (s || '').replace(/[《》\s]/g, '').toLowerCase();
+
+      // Book title: explicit param first, else derive from og:title /
+      // <title> ("第七章_韵母攻略", "韵母攻略 第七章 - 作者 - 云书斋").
+      let fbBookTitle = (bookTitle || '').trim();
+      if (!fbBookTitle) {
+        const rawParts = [
+          current$('meta[property="og:title"]').attr('content') || '',
+          current$('title').text().trim(),
+        ]
+          .flatMap((s) => s.split(/[-_|]/))
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const part of rawParts) {
+          const cleaned = part
+            .replace(/第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[章回节集部篇卷].*$/, '')
+            .replace(/[（(]\s*\d{1,5}\s*[）)]\s*$/, '')
+            .trim();
+          if (cleaned && !/云书斋|百书屋|笔趣阁|飘天|看小说|最新章节/.test(cleaned)) {
+            fbBookTitle = cleaned;
+            break;
+          }
+        }
+      }
+
+      const targetNum = parseChapterNo(chapterTitle || title);
+      const targetTitleNorm = normTitle(chapterTitle || title);
+
+      if (fbBookTitle && (targetNum < 999999 || targetTitleNorm)) {
+        try {
+          const settled = await Promise.allSettled([
+            searchBaishuwu(fbBookTitle),
+            searchYunshuzhai(fbBookTitle),
+            searchDiyizhan(fbBookTitle),
+            searchKyankanshu(fbBookTitle),
+            searchPtwxz(fbBookTitle),
+            searchBiquge(fbBookTitle),
+            searchWebNovels(fbBookTitle),
+          ]);
+          const candidates: any[] = [];
+          for (const s of settled) {
+            if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
+          }
+          const failedUrl = initialRes.finalUrl;
+          // Web-sniffed results often carry suffixes like 章节/完整
+          // (e.g. "韵母攻略章节"); strip them before comparing titles.
+          const stripTitleSuffix = (s: string) =>
+            normTitle(s).replace(/(章节|完整|全集|全文|小说|txt)$/, '');
+          const usable = candidates
+            .filter(
+              (b) =>
+                b &&
+                b.sourceUrl &&
+                (stripTitleSuffix(b.title) === stripTitleSuffix(fbBookTitle) ||
+                  stripTitleSuffix(b.title).startsWith(stripTitleSuffix(fbBookTitle)))
+            )
+            .filter((b) => !isSameSiteHost(b.sourceUrl, failedUrl))
+            .slice(0, 6);
+
+          const fetchCatalogChapters = async (catalogUrl: string) => {
+            const chapters: { title: string; url: string; num: number }[] = [];
+            const seenPages = new Set<string>();
+            let pageUrl = catalogUrl;
+            for (let p = 0; p < 8 && pageUrl && !seenPages.has(pageUrl); p++) {
+              seenPages.add(pageUrl);
+              const { html: catHtml, finalUrl: catFinalUrl } = await fetchWithTranslateFallback(pageUrl, 8000);
+              const cat$ = cheerio.load(catHtml);
+              const containers = cat$(
+                '#list, .listmain, .centent, .book-list, #chapters, .catalog, .chapter-list, .chapter-list-box, .book_chapter, .volume, .chapterlist, dl, .layout-col1, .section-list, .grid, .mulu, ul.chapter, #chapterlist'
+              );
+              const scope = containers.length > 0 ? containers : cat$('body');
+              scope.find('a').each((_, el) => {
+                const href = cat$(el).attr('href');
+                if (!href || href.startsWith('javascript') || href === '#') return;
+                let fullUrl = '';
+                try {
+                  fullUrl = href.startsWith('http') ? href : new URL(href, catFinalUrl).toString();
+                } catch {
+                  return;
+                }
+                const chTitle = cat$(el).text().replace(/\s+/g, ' ').trim();
+                if (!chTitle || !isLikelyChapterLink(fullUrl, catFinalUrl, chTitle, containers.length > 0)) return;
+                chapters.push({ title: chTitle, url: fullUrl, num: parseChapterNo(chTitle) });
+              });
+              if (targetNum < 999999 && chapters.some((c) => c.num === targetNum)) break;
+              let next = '';
+              cat$('a').each((_, el) => {
+                if (next) return;
+                const t = cat$(el).text().trim();
+                const href = cat$(el).attr('href') || '';
+                if (/^(下一页|下页|下一頁)$/.test(t) && href && !href.startsWith('javascript')) {
+                  try {
+                    next = new URL(href, catFinalUrl).toString();
+                  } catch {}
+                }
+              });
+              pageUrl = next;
+            }
+            return chapters;
+          };
+
+          // Try candidates in order, keep the longest text found: some
+          // sources paginate a chapter into subpages, so a first-page
+          // extract can be a few hundred chars while another source
+          // serves the whole chapter on one page.
+          let bestText = '';
+          let bestSource = '';
+          for (const cand of usable) {
+            try {
+              const chapters = await fetchCatalogChapters(cand.sourceUrl);
+              const match =
+                (targetNum < 999999 && chapters.find((c) => c.num === targetNum)) ||
+                chapters.find((c) => normTitle(c.title) === targetTitleNorm);
+              if (!match) continue;
+              const { html: fbHtml } = await fetchWithTranslateFallback(match.url, 8000);
+              const fbText = extractContentText(fbHtml)
+                .replace(/（本章未完，请点击下一页继续阅读）/g, '')
+                .replace(/本章未完，点击下一页继续阅读/g, '')
+                .replace(/请点击下一页继续阅读/g, '')
+                .trim();
+              if (meaningfulLen(fbText) > meaningfulLen(bestText)) {
+                bestText = fbText;
+                bestSource = cand.sourceName || '';
+              }
+              if (meaningfulLen(bestText) >= 2000) break;
+            } catch {}
+          }
+          if (meaningfulLen(bestText) >= 300) {
+            fullChapterText = bestText;
+            fallbackSourceName = bestSource;
+          }
+        } catch {}
+      }
+    }
+
     const chapterResult = {
       title,
       content: fullChapterText,
       wordCount: fullChapterText.length,
       subpageCount,
       url: initialRes.finalUrl,
+      ...(fallbackSourceName ? { fallbackSource: fallbackSourceName } : {}),
     };
     cacheSet(chapterCacheKey, chapterResult);
     res.json(chapterResult);
