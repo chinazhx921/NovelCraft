@@ -1211,17 +1211,202 @@ app.get('/api/search', async (req, res) => {
   res.json(searchResult);
 });
 
+// Find a validated replacement catalog for the same book on another
+// source. Used both when the original source's chapter bodies are
+// empty/junk and when the original source cannot be fetched at all
+// (e.g. yunshuzhai.com unreachable on 2026-12-07: detail requests
+// aborted after 10s and the whole book page failed, even though the
+// same book was readable elsewhere). Candidates must match the title
+// (and author, when both sides name one), yield a real catalog, pass
+// the coverage guard when the original catalog size is known, and
+// serve usable chapter text.
+async function findReplacementCatalog(opts: {
+  title: string;
+  author?: string;
+  excludeUrl: string;
+  originalDistinct?: number;
+}): Promise<{
+  candidate: any;
+  chapters: { index: number; title: string; url: string }[];
+} | null> {
+  const normTitle = (s: string) => (s || '').replace(/[《》\s]/g, '').toLowerCase();
+  // Strip site/edition suffixes, then require an EXACT title match.
+  // A prefix match is not enough: 《凡人修仙传仙界篇》 (the sequel)
+  // starts with 《凡人修仙传》 but is a different book (caught live
+  // 2026-12-07 when the unreachable-source fallback picked it).
+  const stripSuffix = (s: string) => {
+    let t = normTitle(s).replace(/[（(][^（）()]*[）)]$/, '');
+    for (let i = 0; i < 4; i++) {
+      const next = t.replace(
+        /(最新章节列表|最新章节|章节目录|完整版|全文阅读|免费阅读|无弹窗|全集|全文|完整|章节|小说|txt)$/,
+        ''
+      );
+      if (next === t) break;
+      t = next;
+    }
+    return t;
+  };
+  const normAuthor = (s?: string) =>
+    (s || '').replace(/作者[：:]/g, '').replace(/[\s《》]/g, '').toLowerCase();
+  const genericAuthor = (s: string) =>
+    !s || ['网络作家', '未知', '佚名', '作者'].includes(s);
+  const wantedAuthor = normAuthor(opts.author);
+
+  const settled = await Promise.allSettled([
+    searchBaishuwu(opts.title),
+    searchYunshuzhai(opts.title),
+    searchDiyizhan(opts.title),
+    searchKyankanshu(opts.title),
+    searchPtwxz(opts.title),
+    searchBiquge(opts.title),
+    searchWebNovels(opts.title),
+  ]);
+  const candidates: any[] = [];
+  for (const s of settled) {
+    if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
+  }
+
+  const computeUsable = (all: any[]) => {
+    const seenSourceUrls = new Set<string>();
+    return all
+      .filter(
+        (b) =>
+          b && b.sourceUrl && stripSuffix(b.title) === stripSuffix(opts.title)
+      )
+      .filter((b) => !isSameSiteHost(b.sourceUrl, opts.excludeUrl))
+      .filter((b) => {
+        if (seenSourceUrls.has(b.sourceUrl)) return false;
+        seenSourceUrls.add(b.sourceUrl);
+        return true;
+      })
+      .map((b) => {
+        const candAuthor = normAuthor(b.author);
+        // 0 = author matches, 1 = candidate author unknown, 2 = mismatch.
+        const authorScore = genericAuthor(wantedAuthor)
+          ? 1
+          : genericAuthor(candAuthor)
+            ? 1
+            : candAuthor === wantedAuthor ||
+                candAuthor.includes(wantedAuthor) ||
+                wantedAuthor.includes(candAuthor)
+              ? 0
+              : 2;
+        return { b, authorScore };
+      })
+      // When the author is known, never substitute a same-title book by
+      // a different author.
+      .filter(({ authorScore }) => genericAuthor(wantedAuthor) || authorScore < 2)
+      .sort((x, y) => x.authorScore - y.authorScore)
+      .map(({ b }) => b)
+      .slice(0, 6);
+  };
+
+  let usable = computeUsable(candidates);
+  if (usable.length === 0) {
+    // Search sources rate-limit bursts (DuckDuckGo / baishuwu seen
+    // flaky under rapid calls); one delayed retry of the broadest
+    // sources before giving up.
+    await new Promise((r) => setTimeout(r, 1500));
+    const retrySettled = await Promise.allSettled([
+      searchWebNovels(opts.title),
+      searchBaishuwu(opts.title),
+      searchDiyizhan(opts.title),
+    ]);
+    for (const s of retrySettled) {
+      if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
+    }
+    usable = computeUsable(candidates);
+  }
+
+  for (const cand of usable) {
+    try {
+      const links = await fetchCatalogChapterLinks(cand.sourceUrl);
+      if (links.length < 3) continue;
+      const sorted = links
+        .map((c, i) => ({ ...c, order: i }))
+        .sort((a, b) => (a.num !== b.num ? a.num - b.num : a.order - b.order));
+      const seen = new Set<string>();
+      const deduped = sorted.filter((c) => {
+        const key = `${c.num}||${c.title.replace(/\s+/g, '')}||${c.url}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      // Drop promo/recommendation entries mixed into the catalog
+      // (unnumbered, marketing-flavored titles) when the catalog is
+      // mostly properly numbered chapters.
+      const numberedRatio =
+        deduped.filter((c) => c.num < 999999).length / Math.max(1, deduped.length);
+      const cleaned =
+        numberedRatio >= 0.7
+          ? deduped.filter(
+              (c) =>
+                c.num < 999999 ||
+                !/免费阅读|语音听书|最新章节|全文阅读|更新|通知|公告|投票|感言|求月票|请假|新书|外传|放出|上传|延迟/.test(
+                  c.title
+                )
+            )
+          : deduped;
+      if (cleaned.length < 3) continue;
+      // Coverage guard: a replacement catalog that only covers part
+      // of the book is worse than keeping the original catalog +
+      // per-chapter fallback. Only applies when the original
+      // catalog was readable enough to count.
+      const originalDistinct = opts.originalDistinct || 0;
+      const candidateDistinct = new Set(
+        cleaned.map((c) => c.num).filter((n) => n < 999999)
+      ).size;
+      if (originalDistinct >= 10 && candidateDistinct < originalDistinct * 0.7) {
+        continue;
+      }
+      const probes = await Promise.all([
+        probeChapterText(cleaned[0].url),
+        probeChapterText(cleaned[cleaned.length - 1].url),
+      ]);
+      if (!probes.some(Boolean)) continue;
+      // Remember the validated source so per-chapter fallback goes
+      // straight to it for this book.
+      cacheSet(`fbsource:${normTitle(opts.title)}`, {
+        title: cand.title,
+        sourceName: cand.sourceName,
+        sourceUrl: cand.sourceUrl,
+      });
+      return {
+        candidate: cand,
+        chapters: cleaned.map((c, index) => ({
+          index: index + 1,
+          title: c.title,
+          url: c.url,
+        })),
+      };
+    } catch {}
+  }
+  return null;
+}
+
 // 3. Get Book Catalog & Chapters (By URL or ID) with Full Pagination & Numerical Ordering
 app.get('/api/book-detail', async (req, res) => {
-  const { url, id } = req.query as { url?: string; id?: string };
+  const { url, id, title: queryTitle, author: queryAuthor } = req.query as {
+    url?: string;
+    id?: string;
+    title?: string;
+    author?: string;
+  };
 
   let targetUrl = url;
+  // Title/author the caller already knows (from search results). They
+  // let us find the same book on another source when this source is
+  // unreachable; a bare URL alone does not identify the book.
+  let knownTitle = (queryTitle || '').trim();
+  let knownAuthor = (queryAuthor || '').trim();
 
   // If no URL provided but ID is given, find corresponding sourceUrl in TRENDING_BOOKS
   if (!targetUrl && id) {
     const preset = TRENDING_BOOKS.find(b => b.id === id);
     if (preset && preset.sourceUrl) {
       targetUrl = preset.sourceUrl;
+      if (!knownTitle) knownTitle = preset.title || '';
+      if (!knownAuthor) knownAuthor = preset.author || '';
     }
   }
 
@@ -1241,7 +1426,44 @@ app.get('/api/book-detail', async (req, res) => {
       targetUrl = targetUrl.replace('/bookinfo/', '/html/').replace('.html', '/index.html');
     }
 
-    const initialRes = await fetchWithTranslateFallback(targetUrl, 10000);
+    let initialRes: { html: string; finalUrl: string };
+    try {
+      initialRes = await fetchWithTranslateFallback(targetUrl, 10000);
+    } catch (fetchErr: any) {
+      // The source itself is unreachable (down, timing out, or hard
+      // blocking). If the caller told us which book this is, replace
+      // the whole catalog from another validated source instead of
+      // failing the book page outright.
+      if (!knownTitle) throw fetchErr;
+      const replacement = await findReplacementCatalog({
+        title: knownTitle,
+        author: knownAuthor,
+        excludeUrl: targetUrl,
+      });
+      if (!replacement) throw fetchErr;
+      let replacedFromHost = '';
+      try {
+        replacedFromHost = new URL(targetUrl).hostname.replace(/^(www|m)\./, '');
+      } catch {
+        replacedFromHost = targetUrl;
+      }
+      const fallbackResult = {
+        book: {
+          title: knownTitle,
+          author: replacement.candidate.author || knownAuthor || '网络作家',
+          intro:
+            replacement.candidate.intro ||
+            `实时抓取收录《${knownTitle}》全本正文目录`,
+          cover: replacement.candidate.cover || '',
+          sourceUrl: replacement.candidate.sourceUrl,
+          chapters: replacement.chapters,
+          totalChapters: replacement.chapters.length,
+          replacedFrom: replacedFromHost,
+        },
+      };
+      cacheSet(detailCacheKey, fallbackResult);
+      return res.json(fallbackResult);
+    }
     const originalFinalUrl = initialRes.finalUrl;
     let { html, finalUrl } = initialRes;
     let $ = cheerio.load(html);
@@ -1565,100 +1787,23 @@ app.get('/api/book-detail', async (req, res) => {
           if (!midOk) failCount++;
         }
         if (failCount >= 2) {
-          const normTitleLocal = (s: string) => (s || '').replace(/[《》\s]/g, '').toLowerCase();
-          const stripSuffixLocal = (s: string) =>
-            normTitleLocal(s).replace(/(章节|完整|全集|全文|小说|txt)$/, '');
-          const settled = await Promise.allSettled([
-            searchBaishuwu(title),
-            searchYunshuzhai(title),
-            searchDiyizhan(title),
-            searchKyankanshu(title),
-            searchPtwxz(title),
-            searchBiquge(title),
-            searchWebNovels(title),
-          ]);
-          const candidates: any[] = [];
-          for (const s of settled) {
-            if (s.status === 'fulfilled' && Array.isArray(s.value)) candidates.push(...s.value);
-          }
-          const usable = candidates
-            .filter(
-              (b) =>
-                b &&
-                b.sourceUrl &&
-                (stripSuffixLocal(b.title) === stripSuffixLocal(title) ||
-                  stripSuffixLocal(b.title).startsWith(stripSuffixLocal(title)))
-            )
-            .filter((b) => !isSameSiteHost(b.sourceUrl, finalUrl))
-            .slice(0, 4);
-
-          for (const cand of usable) {
+          const originalDistinct = new Set(
+            dedupedChapters.map((c) => c.chapterNumber).filter((n) => n < 999999)
+          ).size;
+          const replacement = await findReplacementCatalog({
+            title,
+            author: knownAuthor || author,
+            excludeUrl: finalUrl,
+            originalDistinct,
+          });
+          if (replacement) {
+            chapters = replacement.chapters;
             try {
-              const links = await fetchCatalogChapterLinks(cand.sourceUrl);
-              if (links.length < 3) continue;
-              const sorted = [...links].sort((a, b) => {
-                if (a.num !== b.num) return a.num - b.num;
-                return 0;
-              });
-              const seen = new Set<string>();
-              const deduped = sorted.filter((c) => {
-                const key = `${c.num}||${c.title.replace(/\s+/g, '')}`;
-                if (seen.has(key)) return false;
-                seen.add(key);
-                return true;
-              });
-              // Drop promo/recommendation entries mixed into the
-              // catalog (unnumbered, marketing-flavored titles) when
-              // the catalog is mostly properly numbered chapters.
-              const numberedRatio =
-                deduped.filter((c) => c.num < 999999).length / Math.max(1, deduped.length);
-              const cleaned =
-                numberedRatio >= 0.7
-                  ? deduped.filter(
-                      (c) =>
-                        c.num < 999999 ||
-                        !/免费阅读|语音听书|最新章节|全文阅读|免费阅读/.test(c.title)
-                    )
-                  : deduped;
-              // Coverage guard: a replacement catalog that only covers
-              // part of the book (e.g. baishuwu pagination truncated
-              // at ~46 of ~100 chapters) is worse than keeping the
-              // original catalog + per-chapter fallback. Require the
-              // candidate to cover most of the original's distinct
-              // chapter numbers.
-              const originalDistinct = new Set(
-                dedupedChapters.map((c) => c.chapterNumber).filter((n) => n < 999999)
-              ).size;
-              const candidateDistinct = new Set(
-                cleaned.map((c) => c.num).filter((n) => n < 999999)
-              ).size;
-              if (originalDistinct >= 10 && candidateDistinct < originalDistinct * 0.7) {
-                continue;
-              }
-              const candOk =
-                (await probeChapterText(cleaned[0].url)) ||
-                (await probeChapterText(cleaned[cleaned.length - 1].url));
-              if (!candOk) continue;
-              chapters = cleaned.map((c, index) => ({
-                index: index + 1,
-                title: c.title,
-                url: c.url,
-              }));
-              try {
-                replacedFrom = new URL(finalUrl).hostname.replace(/^(www|m)\./, '');
-              } catch {
-                replacedFrom = finalUrl;
-              }
-              responseSourceUrl = cand.sourceUrl;
-              // Remember the validated source so per-chapter fallback
-              // goes straight to it for this book.
-              cacheSet(`fbsource:${normTitleLocal(title)}`, {
-                title: cand.title,
-                sourceName: cand.sourceName,
-                sourceUrl: cand.sourceUrl,
-              });
-              break;
-            } catch {}
+              replacedFrom = new URL(finalUrl).hostname.replace(/^(www|m)\./, '');
+            } catch {
+              replacedFrom = finalUrl;
+            }
+            responseSourceUrl = replacement.candidate.sourceUrl;
           }
         }
       } catch {}

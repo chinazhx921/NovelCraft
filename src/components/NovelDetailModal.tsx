@@ -59,8 +59,11 @@ export const NovelDetailModal: React.FC<NovelDetailModalProps> = ({
     const fetchCatalog = async () => {
       setLoading(true);
       try {
+        // Pass title/author too: if this source is unreachable, the
+        // API uses them to replace the catalog from another source
+        // instead of failing the book page.
         const queryParams = novel.sourceUrl
-          ? `url=${encodeURIComponent(novel.sourceUrl)}`
+          ? `url=${encodeURIComponent(novel.sourceUrl)}&title=${encodeURIComponent(novel.title)}&author=${encodeURIComponent(novel.author || '')}`
           : `id=${encodeURIComponent(novel.id)}`;
 
         const res = await fetch(`/api/book-detail?${queryParams}`);

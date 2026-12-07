@@ -76,7 +76,11 @@ export default function App() {
       const q = hash.get('q');
       if (bookUrl) {
         const src = hash.get('source') || activeSource;
-        fetch(`/api/book-detail?url=${encodeURIComponent(bookUrl)}`)
+        const hashTitle = hash.get('title') || '';
+        const hashAuthor = hash.get('author') || '';
+        fetch(
+          `/api/book-detail?url=${encodeURIComponent(bookUrl)}&title=${encodeURIComponent(hashTitle)}&author=${encodeURIComponent(hashAuthor)}`
+        )
           .then((r) => r.json())
           .then((data) => {
             if (data.book?.title) {
@@ -114,7 +118,11 @@ export default function App() {
   useEffect(() => {
     try {
       if (selectedNovel?.sourceUrl) {
-        window.history.replaceState(null, '', `#book=${encodeURIComponent(selectedNovel.sourceUrl)}`);
+        const params = new URLSearchParams();
+        params.set('book', selectedNovel.sourceUrl);
+        if (selectedNovel.title) params.set('title', selectedNovel.title);
+        if (selectedNovel.author) params.set('author', selectedNovel.author);
+        window.history.replaceState(null, '', `#${params.toString()}`);
       } else if (!readerState && !selectedNovel && searchQuery) {
         const params = new URLSearchParams();
         params.set('q', searchQuery);
